@@ -25,6 +25,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <map>
+#include <functional>
 #include <new>
 #include <vector>
 #include <gflags/gflags.h>
@@ -34,6 +35,7 @@
 #include "butil/iobuf_inl.h"
 #include "butil/logging.h"
 #include "butil/scoped_lock.h"
+#include "brpc/rdma/rdma_helper.h"
 
 namespace brpc {
 namespace rdma {
@@ -62,6 +64,8 @@ struct SrqReceivePool::Region {
     uint32_t count{0};
     // Registered extent (alignment padding, if any, is not registered).
     size_t bytes{0};
+    // Allocated extent passed to free_region (may include alignment rounding).
+    size_t allocation_bytes{0};
     // Owner-only allocation order and usage. Returns remain in use until the
     // owner detaches them, even if the final application reference is gone.
     size_t index{0};
@@ -69,6 +73,12 @@ struct SrqReceivePool::Region {
     Buffer* free{nullptr};
     // Whether destruction must first remove the address index entry.
     bool published{false};
+    // Whether `bytes` has been added to registry.bytes.
+    bool accounted{false};
+    // Whether on_region_registered succeeded and needs on_region_unregistered.
+    bool hook_registered{false};
+    std::function<void(void*, size_t)> on_region_unregistered;
+    std::function<void(void*, size_t)> free_region;
 
     static bool Later(const Region* lhs, const Region* rhs) {
         return lhs->index > rhs->index;
@@ -108,6 +118,11 @@ struct PoolRegistry {
         void* memory;
         // Bytes still registered with the provider.
         size_t bytes;
+        // Allocated extent to pass to free_region once deregistration succeeds.
+        size_t allocation_bytes;
+        bool hook_registered;
+        std::function<void(void*, size_t)> on_region_unregistered;
+        std::function<void(void*, size_t)> free_region;
     };
 
     // Lookups may point inside a region, so upper_bound must find its
@@ -161,18 +176,35 @@ SrqReceivePool::Region::~Region() {
         int rc = IbvDeregMr(mr);
         BAIDU_SCOPED_LOCK(registry.mutex);
         if (rc == 0) {
-            registry.bytes -= bytes;
+            if (accounted) {
+                registry.bytes -= bytes;
+            }
         } else {
             // A failed deregistration still owns the pages. Keep accounting
             // and allocation ownership until RetryDeregistrations succeeds.
             LOG(ERROR) << "Cannot deregister SRQ receive region, mr=" << mr
                        << ", bytes=" << bytes << ", rc=" << rc << ": " << berror(rc)
                        << ", retaining its pages";
-            registry.retired.push_back({mr, memory, bytes});
+            if (!accounted) {
+                registry.bytes += bytes;
+            }
+            registry.retired.push_back({
+                mr, memory, bytes, allocation_bytes, hook_registered,
+                std::move(on_region_unregistered), std::move(free_region)});
             memory = nullptr;
+            hook_registered = false;
         }
     }
-    ::free(memory);
+    if (memory != nullptr) {
+        if (hook_registered && on_region_unregistered) {
+            on_region_unregistered(memory, bytes);
+        }
+        if (free_region) {
+            free_region(memory, allocation_bytes);
+        } else {
+            ::free(memory);
+        }
+    }
 }
 
 void* SrqReceivePool::operator new(size_t bytes) {
@@ -233,27 +265,62 @@ std::unique_ptr<SrqReceivePool::Region> SrqReceivePool::PrepareRegion(uint32_t c
     region->count = count;
     region->bytes = _block_size * count;
     constexpr size_t hugepage_size = 2 * 1024 * 1024;
-    int err = ENOMEM;
-    if (_hugepages && region->bytes >= hugepage_size &&
-        region->bytes <= SIZE_MAX - (hugepage_size - 1)) {
-        size_t allocation = (region->bytes + hugepage_size - 1) & ~(hugepage_size - 1);
-        err = posix_memalign(&region->memory, hugepage_size, allocation);
-        if (err == 0) {
-            // THP is a hint, not a requirement. Ordinary pages remain valid if
-            // madvise or huge-page allocation fails. Both paths use free(),
-            // including the delayed deregistration quarantine.
-            madvise(region->memory, allocation, MADV_HUGEPAGE);
+    RdmaMemoryHooks hooks = GetRdmaMemoryHooks();
+    if (hooks.alloc_region) {
+        const bool use_huge_align =
+            _hugepages && region->bytes >= hugepage_size &&
+            region->bytes <= SIZE_MAX - (hugepage_size - 1);
+        const size_t alignment = use_huge_align ? hugepage_size : 4096;
+        const size_t allocation =
+            use_huge_align ? ((region->bytes + hugepage_size - 1) & ~(hugepage_size - 1))
+                           : region->bytes;
+        errno = 0;
+        region->memory = hooks.alloc_region(alignment, allocation);
+        if (region->memory == nullptr) {
+            int err = errno != 0 ? errno : ENOMEM;
+            LOG_EVERY_SECOND(ERROR) << "Custom allocator failed for SRQ receive region, pool="
+                                    << this << ", bytes=" << allocation << ", rc=" << err
+                                    << ": " << berror(err);
+            errno = err;
+            return nullptr;
         }
-    }
-    if (err != 0) {
-        err = posix_memalign(&region->memory, 4096, region->bytes);
-    }
-    if (err != 0) {
-        LOG_EVERY_SECOND(ERROR) << "Fail to allocate SRQ receive region, pool=" << this
-                                << ", bytes=" << region->bytes << ", rc=" << err
-                                << ": " << berror(err);
-        errno = err;
-        return nullptr;
+        if (reinterpret_cast<uintptr_t>(region->memory) % 4096 != 0) {
+            LOG_EVERY_SECOND(ERROR) << "Custom allocator returned unaligned SRQ receive region, "
+                                       "pool=" << this << ", addr=" << region->memory;
+            hooks.free_region(region->memory, allocation);
+            region->memory = nullptr;
+            errno = EINVAL;
+            return nullptr;
+        }
+        region->allocation_bytes = allocation;
+        region->free_region = std::move(hooks.free_region);
+    } else {
+        int err = ENOMEM;
+        if (_hugepages && region->bytes >= hugepage_size &&
+            region->bytes <= SIZE_MAX - (hugepage_size - 1)) {
+            size_t allocation = (region->bytes + hugepage_size - 1) & ~(hugepage_size - 1);
+            err = posix_memalign(&region->memory, hugepage_size, allocation);
+            if (err == 0) {
+                region->allocation_bytes = allocation;
+                // THP is a hint, not a requirement. Ordinary pages remain valid if
+                // madvise or huge-page allocation fails. Both paths use free(),
+                // including the delayed deregistration quarantine.
+                madvise(region->memory, allocation, MADV_HUGEPAGE);
+            }
+        }
+        if (err != 0) {
+            err = posix_memalign(&region->memory, 4096, region->bytes);
+            if (err == 0) {
+                region->allocation_bytes = region->bytes;
+            }
+        }
+        if (err != 0) {
+            LOG_EVERY_SECOND(ERROR) << "Fail to allocate SRQ receive region, pool=" << this
+                                    << ", bytes=" << region->bytes << ", rc=" << err
+                                    << ": " << berror(err);
+            errno = err;
+            return nullptr;
+        }
     }
 
     region->buffers = std::make_unique<Buffer[]>(region->count);
@@ -281,11 +348,27 @@ std::unique_ptr<SrqReceivePool::Region> SrqReceivePool::PrepareRegion(uint32_t c
         return nullptr;
     }
 
+    if (hooks.on_region_registered) {
+        errno = 0;
+        int rc = hooks.on_region_registered(region->memory, region->bytes);
+        if (rc != 0) {
+            int error = errno != 0 ? errno : EIO;
+            LOG_EVERY_SECOND(ERROR)
+                << "Fail to run on_region_registered hook for SRQ receive region, pool=" << this
+                << ", bytes=" << region->bytes << ", rc=" << rc;
+            errno = error;
+            return nullptr;
+        }
+        region->hook_registered = true;
+        region->on_region_unregistered = std::move(hooks.on_region_unregistered);
+    }
+
     auto& registry = Registry();
     {
         BAIDU_SCOPED_LOCK(registry.mutex);
         registry.bytes += region->bytes;
     }
+    region->accounted = true;
     for (uint32_t i = 0; i < region->count; ++i) {
         auto* buffer = &region->buffers[i];
         buffer->_pool = this;
@@ -608,7 +691,14 @@ size_t SrqReceivePool::RetryDeregistrations() {
             if (IbvDeregMr(region.mr) != 0) {
                 return false;
             }
-            free(region.memory);
+            if (region.hook_registered && region.on_region_unregistered) {
+                region.on_region_unregistered(region.memory, region.bytes);
+            }
+            if (region.free_region) {
+                region.free_region(region.memory, region.allocation_bytes);
+            } else {
+                ::free(region.memory);
+            }
             released_bytes += region.bytes;
             return true;
         });

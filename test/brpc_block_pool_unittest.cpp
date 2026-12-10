@@ -20,9 +20,12 @@
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #if BRPC_WITH_RDMA
+#include <stdlib.h>
 #include "bthread/bthread.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/time.h"
 #include "brpc/rdma/block_pool.h"
+#include "brpc/rdma/rdma_helper.h"
 
 class BlockPoolTest : public ::testing::Test {
 protected:
@@ -36,6 +39,7 @@ DECLARE_int32(rdma_memory_pool_initial_size_mb);
 DECLARE_int32(rdma_memory_pool_increase_size_mb);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_memory_pool_buckets);
+DECLARE_bool(rdma_memory_pool_user_specified_memory);
 extern void DestroyBlockPool();
 extern int GetBlockType(void* buf);
 extern size_t GetGlobalLen(int block_type);
@@ -208,6 +212,81 @@ TEST_F(BlockPoolTest, dump_info) {
     DeallocBlock(buf);
     DumpMemoryPoolInfo(std::cout);
     DestroyBlockPool();
+}
+
+TEST_F(BlockPoolTest, memory_hooks_custom_allocator) {
+    RdmaMemoryHooks invalid;
+    invalid.alloc_region = [](size_t, size_t) -> void* { return nullptr; };
+    EXPECT_EQ(-1, SetRdmaMemoryHooks(invalid));
+    EXPECT_EQ(EINVAL, errno);
+
+    int alloc_count = 0;
+    int free_count = 0;
+    RdmaMemoryHooks hooks;
+    hooks.alloc_region = [&](size_t alignment, size_t bytes) -> void* {
+        ++alloc_count;
+        void* p = nullptr;
+        if (posix_memalign(&p, alignment, bytes) != 0) {
+            return nullptr;
+        }
+        return p;
+    };
+    hooks.free_region = [&](void* addr, size_t) {
+        ++free_count;
+        free(addr);
+    };
+    ASSERT_EQ(0, SetRdmaMemoryHooks(hooks));
+    auto reset_hooks = butil::MakeScopeGuard([] {
+        SetRdmaMemoryHooks(RdmaMemoryHooks());
+    });
+
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 2;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    ASSERT_TRUE(InitBlockPool(DummyCallback));
+    EXPECT_EQ(1, alloc_count);
+    EXPECT_EQ(0, free_count);
+
+    void* buf = AllocBlock(GetBlockSize(0));
+    ASSERT_NE(nullptr, buf);
+    DeallocBlock(buf);
+
+    DestroyBlockPool();
+    EXPECT_EQ(1, free_count);
+}
+
+TEST_F(BlockPoolTest, user_specified_region_not_freed_by_pool) {
+    bool old_user_specified = FLAGS_rdma_memory_pool_user_specified_memory;
+    FLAGS_rdma_memory_pool_user_specified_memory = true;
+    auto restore_flag = butil::MakeScopeGuard([&] {
+        FLAGS_rdma_memory_pool_user_specified_memory = old_user_specified;
+    });
+
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 2;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    ASSERT_TRUE(InitBlockPool(DummyCallback));
+
+    void* mem = nullptr;
+    ASSERT_EQ(0, posix_memalign(&mem, 4096, 64 * 1024 * 1024));
+    auto free_mem = butil::MakeScopeGuard([&] { free(mem); });
+
+    // Unaligned pointer must fail without freeing caller memory.
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(static_cast<char*>(mem) + 1, 64, 0));
+    EXPECT_EQ(EINVAL, errno);
+
+    // Valid user region succeeds and is not freed by DestroyBlockPool().
+    ASSERT_EQ(mem, ExtendBlockPoolByUser(mem, 64, 0));
+    void* buf = AllocBlock(GetBlockSize(0));
+    ASSERT_NE(nullptr, buf);
+    DeallocBlock(buf);
+
+    DestroyBlockPool();
+    // Touching mem after DestroyBlockPool verifies the pool did not free it.
+    static_cast<char*>(mem)[0] = 42;
+    EXPECT_EQ(42, static_cast<char*>(mem)[0]);
 }
 
 #endif  // if BRPC_WITH_RDMA

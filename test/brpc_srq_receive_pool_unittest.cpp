@@ -28,6 +28,7 @@
 #include "butil/iobuf.h"
 #include "butil/memory/scope_guard.h"
 #include "brpc/rdma/block_pool.h"
+#include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/rdma_async_event.h"
 
@@ -736,6 +737,95 @@ TEST(RdmaAsyncEventTest, context_can_be_deleted_at_ack_after_capture) {
     EXPECT_TRUE(brpc::rdma::DispatchRdmaAsyncEvent(&event));
     EXPECT_EQ("capture ack callback", async_order);
     EXPECT_EQ(nullptr, qp.qp_context);
+}
+
+TEST_F(SrqReceivePoolTest, memory_hooks_register_unregister_and_custom_alloc) {
+    butil::atomic<int> allocs{0};
+    butil::atomic<int> frees{0};
+    butil::atomic<int> hook_regs{0};
+    butil::atomic<int> hook_unregs{0};
+    void* registered_addr = nullptr;
+    size_t registered_bytes = 0;
+
+    brpc::rdma::RdmaMemoryHooks hooks;
+    hooks.alloc_region = [&](size_t alignment, size_t bytes) -> void* {
+        allocs.fetch_add(1, butil::memory_order_relaxed);
+        void* p = nullptr;
+        if (posix_memalign(&p, alignment, bytes) != 0) {
+            return nullptr;
+        }
+        return p;
+    };
+    hooks.free_region = [&](void* addr, size_t) {
+        frees.fetch_add(1, butil::memory_order_relaxed);
+        free(addr);
+    };
+    hooks.on_region_registered = [&](void* addr, size_t bytes) -> int {
+        registered_addr = addr;
+        registered_bytes = bytes;
+        hook_regs.fetch_add(1, butil::memory_order_relaxed);
+        return 0;
+    };
+    hooks.on_region_unregistered = [&](void* addr, size_t bytes) {
+        EXPECT_EQ(registered_addr, addr);
+        EXPECT_EQ(registered_bytes, bytes);
+        hook_unregs.fetch_add(1, butil::memory_order_relaxed);
+    };
+    ASSERT_EQ(0, brpc::rdma::SetRdmaMemoryHooks(hooks));
+    auto reset_hooks = butil::MakeScopeGuard([] {
+        brpc::rdma::SetRdmaMemoryHooks(brpc::rdma::RdmaMemoryHooks());
+    });
+
+    ibv_pd pd = {};
+    SrqReceivePool* pool = SrqReceivePool::Create(&pd, 8192, 8, 4, 4);
+    ASSERT_NE(nullptr, pool);
+    EXPECT_EQ(1, allocs.load());
+    EXPECT_EQ(1, hook_regs.load());
+    EXPECT_EQ(0, hook_unregs.load());
+    EXPECT_EQ(0, frees.load());
+    EXPECT_EQ(8192u * 4u, registered_bytes);
+
+    pool->Stop();
+    EXPECT_EQ(1, hook_unregs.load());
+    EXPECT_EQ(1, frees.load());
+}
+
+TEST_F(SrqReceivePoolTest, memory_hook_registration_failure_rolls_back) {
+    butil::atomic<int> allocs{0};
+    butil::atomic<int> frees{0};
+    butil::atomic<int> hook_unregs{0};
+
+    brpc::rdma::RdmaMemoryHooks hooks;
+    hooks.alloc_region = [&](size_t alignment, size_t bytes) -> void* {
+        allocs.fetch_add(1, butil::memory_order_relaxed);
+        void* p = nullptr;
+        return posix_memalign(&p, alignment, bytes) == 0 ? p : nullptr;
+    };
+    hooks.free_region = [&](void* addr, size_t) {
+        frees.fetch_add(1, butil::memory_order_relaxed);
+        free(addr);
+    };
+    hooks.on_region_registered = [&](void*, size_t) -> int {
+        errno = ENOMEM;
+        return -1;
+    };
+    hooks.on_region_unregistered = [&](void*, size_t) {
+        hook_unregs.fetch_add(1, butil::memory_order_relaxed);
+    };
+    ASSERT_EQ(0, brpc::rdma::SetRdmaMemoryHooks(hooks));
+    auto reset_hooks = butil::MakeScopeGuard([] {
+        brpc::rdma::SetRdmaMemoryHooks(brpc::rdma::RdmaMemoryHooks());
+    });
+
+    ibv_pd pd = {};
+    EXPECT_EQ(nullptr, SrqReceivePool::Create(&pd, 8192, 8, 4, 4));
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_EQ(1, allocs.load());
+    EXPECT_EQ(1, frees.load());
+    EXPECT_EQ(0, hook_unregs.load());
+    EXPECT_EQ(1, registrations.load());
+    EXPECT_EQ(1, deregistrations.load());
+    EXPECT_EQ(0u, SrqReceivePool::RegisteredBytes());
 }
 }  // namespace
 #endif  // BRPC_WITH_RDMA

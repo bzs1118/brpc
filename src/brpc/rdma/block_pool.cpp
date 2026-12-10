@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <functional>
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/fast_rand.h"
@@ -27,6 +28,7 @@
 #include "butil/thread_local.h"
 #include "butil/memory/scope_guard.h"
 #include "brpc/rdma/block_pool.h"
+#include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/srq_receive_pool.h"
 
 namespace brpc {
@@ -65,9 +67,11 @@ struct IdleNode {
 struct Region {
     Region() { start = 0; }
     uintptr_t start;
-    size_t size;
-    uint32_t block_type;
-    uint32_t id;  // lkey
+    size_t size{0};
+    uint32_t block_type{0};
+    uint32_t id{0};  // lkey
+    bool user_owned{false};
+    std::function<void(void*, size_t)> free_region;
 };
 
 static const int32_t RDMA_MEMORY_POOL_MIN_REGIONS = 1;
@@ -133,9 +137,25 @@ uint32_t GetRegionId(const void* buf) {
     return r->id;
 }
 
-static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int block_type) {
-    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
-        free(region_base);
+static void FreePoolRegionMemory(void* addr, size_t size,
+                                 const std::function<void(void*, size_t)>& free_region) {
+    if (addr == nullptr) {
+        return;
+    }
+    if (free_region) {
+        free_region(addr, size);
+    } else {
+        free(addr);
+    }
+}
+
+static void* ExtendBlockPoolImpl(void* region_base, size_t region_size,
+                                 int block_type, bool user_owned,
+                                 std::function<void(void*, size_t)> free_region) {
+    auto region_base_guard = butil::MakeScopeGuard([&]() {
+        if (!user_owned) {
+            FreePoolRegionMemory(region_base, region_size, free_region);
+        }
     });
 
     if (g_region_num == FLAGS_rdma_memory_pool_max_regions) {
@@ -144,12 +164,8 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
         return nullptr;
     }
 
-    uint32_t id = g_cb(region_base, region_size);
-    if (id == 0) {
-        errno = EINVAL;
-        return nullptr;
-    }
-
+    // Allocate metadata nodes before calling g_cb so a failed allocation never
+    // leaves a registered MR dangling behind a freed region.
     IdleNode* node[g_buckets];
     for (size_t i = 0; i < g_buckets; ++i) {
         node[i] = butil::get_object<IdleNode>();
@@ -163,11 +179,22 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
         }
     }
 
+    uint32_t id = g_cb(region_base, region_size);
+    if (id == 0) {
+        for (size_t i = 0; i < g_buckets; ++i) {
+            butil::return_object<IdleNode>(node[i]);
+        }
+        errno = EINVAL;
+        return nullptr;
+    }
+
     Region* region = &g_regions[g_region_num++];
     region->start = (uintptr_t)region_base;
     region->size = region_size;
     region->id = id;
     region->block_type = block_type;
+    region->user_owned = user_owned;
+    region->free_region = std::move(free_region);
 
     for (size_t i = 0; i < g_buckets; ++i) {
         node[i]->start = (void*)(region->start + i * (region_size / g_buckets));
@@ -186,7 +213,7 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
 
 // Extend the block pool with a new region (with different region ID)
 static void* ExtendBlockPool(size_t region_size, int block_type) {
-    if (region_size < 1 || block_type < 0) {
+    if (region_size < 1 || block_type < 0 || block_type >= BLOCK_SIZE_COUNT) {
         errno = EINVAL;
         return nullptr;
     }
@@ -201,25 +228,55 @@ static void* ExtendBlockPool(size_t region_size, int block_type) {
     // Regularize region size
     region_size = region_size * BYTES_IN_MB / g_block_size[block_type] / g_buckets;
     region_size *= g_block_size[block_type] * g_buckets;
+    if (region_size == 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
 
     LOG(INFO) << "Start extend rdma memory " << region_size / BYTES_IN_MB << "MB";
 
+    RdmaMemoryHooks hooks = GetRdmaMemoryHooks();
     void* region_base = nullptr;
-    if (posix_memalign(&region_base, 4096, region_size) != 0) {
+    std::function<void(void*, size_t)> free_region;
+    if (hooks.alloc_region) {
+        constexpr size_t kHugeAlign = 2 * BYTES_IN_MB;
+        size_t alignment = (block_type == BLOCK_HUGE && region_size >= kHugeAlign)
+                               ? kHugeAlign
+                               : 4096;
+        errno = 0;
+        region_base = hooks.alloc_region(alignment, region_size);
+        if (region_base == nullptr) {
+            if (errno == 0) {
+                errno = ENOMEM;
+            }
+            PLOG_EVERY_SECOND(ERROR) << "Custom RDMA region allocator failed";
+            return nullptr;
+        }
+        if (reinterpret_cast<uintptr_t>(region_base) % 4096 != 0) {
+            LOG_EVERY_SECOND(ERROR) << "Custom RDMA region allocator returned "
+                                       "unaligned address: " << region_base;
+            hooks.free_region(region_base, region_size);
+            errno = EINVAL;
+            return nullptr;
+        }
+        free_region = std::move(hooks.free_region);
+    } else if (posix_memalign(&region_base, 4096, region_size) != 0) {
         PLOG_EVERY_SECOND(ERROR) << "Memory not enough";
         return nullptr;
     }
 
-    return ExtendBlockPoolImpl(region_base, region_size, block_type);
+    return ExtendBlockPoolImpl(region_base, region_size, block_type,
+                               false, std::move(free_region));
 }
 
 void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type) {
-    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
-        free(region_base);
-    });
-
     if (!FLAGS_rdma_memory_pool_user_specified_memory) {
         LOG_EVERY_SECOND(ERROR) << "User extend memory is disabled";
+        errno = EPERM;
+        return nullptr;
+    }
+    if (region_base == nullptr || block_type < 0 || block_type >= BLOCK_SIZE_COUNT) {
+        errno = EINVAL;
         return nullptr;
     }
     if (reinterpret_cast<uintptr_t>(region_base) % 4096 != 0) {
@@ -231,10 +288,13 @@ void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_typ
     region_size =
         region_size * BYTES_IN_MB / g_block_size[block_type] / g_buckets;
     region_size *= g_block_size[block_type] * g_buckets;
+    if (region_size == 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
 
-    region_base_guard.dismiss();
     BAIDU_SCOPED_LOCK(g_info->extend_lock);
-    return ExtendBlockPoolImpl(region_base, region_size, block_type);
+    return ExtendBlockPoolImpl(region_base, region_size, block_type, true, {});
 }
 
 bool InitBlockPool(RegisterCallback cb) {
@@ -628,8 +688,17 @@ void DestroyBlockPool() {
         if (g_regions[i].start == 0) {
             break;
         }
-        free((void*)g_regions[i].start);
+        if (!g_regions[i].user_owned) {
+            FreePoolRegionMemory((void*)g_regions[i].start,
+                                 g_regions[i].size,
+                                 g_regions[i].free_region);
+        }
         g_regions[i].start = 0;
+        g_regions[i].size = 0;
+        g_regions[i].block_type = 0;
+        g_regions[i].id = 0;
+        g_regions[i].user_owned = false;
+        g_regions[i].free_region = nullptr;
     }
     g_region_num = 0;
     g_cb = nullptr;

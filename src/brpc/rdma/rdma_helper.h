@@ -29,6 +29,50 @@
 namespace brpc {
 namespace rdma {
 
+// Optional lifecycle hooks for RDMA memory regions allocated by brpc
+// (both the block_pool used by dedicated RQ and SrqReceivePool used by SRQ).
+// For example, GPU servers can register RDMA receive regions as CUDA
+// host-pinned memory (via cudaHostRegister/cudaHostUnregister or
+// cudaMallocHost/cudaFreeHost) so H2D cudaMemcpyAsync can read directly from
+// zero-copy IOBuf blocks without an extra host-to-host copy.
+//
+// Must be configured via SetRdmaMemoryHooks() before GlobalRdmaInitializeOrDie().
+struct RdmaMemoryHooks {
+    // Optional custom region allocator/deallocator pair. When both are set,
+    // they replace posix_memalign/free for pool-allocated RDMA regions.
+    // `alignment` is a power-of-two byte alignment (at least 4096).
+    // `alloc_region` must return a 4096-byte-aligned address, or nullptr on
+    // failure (optionally setting errno).
+    std::function<void*(size_t alignment, size_t bytes)> alloc_region;
+    std::function<void(void* addr, size_t bytes)> free_region;
+
+    // Optional hooks invoked around RDMA MR lifecycle for pool regions:
+    // - `on_region_registered` is called right after ibv_reg_mr succeeds.
+    //   Return 0 on success; non-zero fails region creation and rolls back
+    //   ibv_dereg_mr and region memory.
+    // - `on_region_unregistered` is called after ibv_dereg_mr succeeds and
+    //   before the underlying region memory is freed (including deferred
+    //   deregistration retries in SRQ).
+    std::function<int(void* addr, size_t bytes)> on_region_registered;
+    std::function<void(void* addr, size_t bytes)> on_region_unregistered;
+};
+
+// Configure global RDMA memory hooks. Must be called before
+// GlobalRdmaInitializeOrDie(). Passing a default-constructed RdmaMemoryHooks
+// resets to default behavior.
+// Returns 0 on success, -1 on error (errno=EINVAL if only one of
+// alloc_region/free_region is set; errno=EBUSY if RDMA is already initialized).
+int SetRdmaMemoryHooks(const RdmaMemoryHooks& hooks);
+
+// Return a copy of the currently installed RDMA memory hooks.
+RdmaMemoryHooks GetRdmaMemoryHooks();
+
+// Extend the RDMA block_pool with a user-provided memory region when
+// FLAGS_rdma_memory_pool_user_specified_memory is true.
+// `region_size` is in MB. Caller retains ownership if registration fails.
+void* UserExtendBlockPool(void* region_base, size_t region_size,
+                          int block_type);
+
 // Initialize RDMA environment
 // Exit if failed
 void GlobalRdmaInitializeOrDie();

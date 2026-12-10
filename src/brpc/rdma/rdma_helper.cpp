@@ -105,11 +105,24 @@ DEFINE_int32(rdma_port, 1, "The port number to use. For RoCE, it is always 1.");
 DEFINE_int32(rdma_gid_index, -1, "The GID index to use. -1 means using the last one.");
 DECLARE_bool(rdma_connect_srq);
 
+struct RegisteredPoolRegion {
+    ibv_mr* mr;
+    void* addr;
+    size_t size;
+    bool hook_registered;
+    std::function<void(void*, size_t)> on_region_unregistered;
+};
+
 static ibv_device** g_devices = nullptr;
 static ibv_context* g_context = nullptr;
 static SocketId g_async_socket;
 static ibv_pd* g_pd = nullptr;
-static std::vector<ibv_mr*>* g_mrs = nullptr; // mr registered by brpc
+static std::vector<RegisteredPoolRegion>* g_mrs = nullptr; // mr registered by brpc
+
+// Hooks may be read during pool teardown/atexit; keep storage alive for the
+// process lifetime.
+static pthread_mutex_t g_memory_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
+static RdmaMemoryHooks* g_memory_hooks = nullptr;
 
 // A user buffer can outlive GlobalRelease(). Keep the lock valid for its
 // deleter and hold it through verbs operations before releasing the PD.
@@ -164,7 +177,16 @@ static void GlobalRelease() {
 
     if (g_mrs) {
         for (size_t i = 0; i < g_mrs->size(); ++i) {
-            IbvDeregMr((*g_mrs)[i]);
+            const RegisteredPoolRegion& region = (*g_mrs)[i];
+            int rc = IbvDeregMr(region.mr);
+            if (rc == 0) {
+                if (region.hook_registered && region.on_region_unregistered) {
+                    region.on_region_unregistered(region.addr, region.size);
+                }
+            } else {
+                LOG(WARNING) << "Fail to deregister pool MR at " << region.addr
+                             << ": " << berror(rc);
+            }
         }
         delete g_mrs;
         g_mrs = nullptr;
@@ -186,6 +208,32 @@ static void GlobalRelease() {
     }
 }
 
+int SetRdmaMemoryHooks(const RdmaMemoryHooks& hooks) {
+    if (IsRdmaAvailable()) {
+        errno = EBUSY;
+        return -1;
+    }
+    if (static_cast<bool>(hooks.alloc_region) !=
+        static_cast<bool>(hooks.free_region)) {
+        errno = EINVAL;
+        return -1;
+    }
+    BAIDU_SCOPED_LOCK(g_memory_hooks_lock);
+    if (g_memory_hooks == nullptr) {
+        g_memory_hooks = new RdmaMemoryHooks;
+    }
+    *g_memory_hooks = hooks;
+    return 0;
+}
+
+RdmaMemoryHooks GetRdmaMemoryHooks() {
+    BAIDU_SCOPED_LOCK(g_memory_hooks_lock);
+    if (g_memory_hooks == nullptr) {
+        return RdmaMemoryHooks();
+    }
+    return *g_memory_hooks;
+}
+
 void* UserExtendBlockPool(void* region_base, size_t region_size,
                           int block_type) {
     return ExtendBlockPoolByUser(region_base, region_size, block_type);
@@ -203,7 +251,27 @@ uint32_t RdmaRegisterMemory(void* buf, size_t size) {
             return 0;
         }
     }
-    g_mrs->push_back(mr);
+    RdmaMemoryHooks hooks = GetRdmaMemoryHooks();
+    bool hook_registered = false;
+    if (hooks.on_region_registered) {
+        int saved_errno = errno;
+        errno = 0;
+        int rc = hooks.on_region_registered(buf, size);
+        if (rc != 0) {
+            int hook_errno = errno != 0 ? errno : EIO;
+            LOG(ERROR) << "Fail to run on_region_registered hook for pool region"
+                       << ", addr=" << buf << ", size=" << size << ", rc=" << rc;
+            int dereg_rc = IbvDeregMr(mr);
+            LOG_IF(WARNING, dereg_rc != 0)
+                << "Fail to roll back pool MR after hook failure: " << berror(dereg_rc);
+            errno = hook_errno;
+            return 0;
+        }
+        errno = saved_errno;
+        hook_registered = true;
+    }
+    g_mrs->push_back(RegisteredPoolRegion{
+        mr, buf, size, hook_registered, std::move(hooks.on_region_unregistered)});
     return mr->lkey;
 }
 
@@ -507,7 +575,7 @@ static void GlobalRdmaInitializeOrDieImpl() {
         BAIDU_SCOPED_LOCK(g_user_mrs_lock);
         g_user_mrs = user_mrs;
     }
-    g_mrs = new std::vector<ibv_mr*>;
+    g_mrs = new std::vector<RegisteredPoolRegion>;
 
     ibv_device_attr attr;
     if (IbvQueryDevice(g_context, &attr) != 0) {

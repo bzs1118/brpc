@@ -77,9 +77,10 @@ bool InitBlockPool(RegisterCallback cb);
 
 // In scenarios where users need to manually specify memory regions (e.g., using
 // hugepages or custom memory pools), when
-// FLAGS_rdma_memory_pool_user_specified_memory is true, user is  responsibility
-// of extending memory blocks , this ensuring flexibility for advanced use
-// cases.
+// FLAGS_rdma_memory_pool_user_specified_memory is true, user is responsible
+// for extending memory blocks, ensuring flexibility for advanced use cases.
+// `region_base` must be 4096-byte aligned and `region_size` is in MB.
+// The caller retains ownership of `region_base` if this call fails.
 void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type);
 
 // Allocate a buf with length at least @a size (require: size>0)
